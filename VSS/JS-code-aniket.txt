@@ -1,0 +1,231 @@
+<!doctype html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>QR Station (Per-UID bind)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin:16px; }
+    #reader { width: 100%; max-width: 480px; margin: 12px auto; }
+    label, input, button { display:block; margin:8px 0; }
+    #log { white-space: pre-wrap; background:#f5f5f5; padding:8px; }
+    table { border-collapse: collapse; width:100%; margin-top:12px; }
+    th, td { border:1px solid #ddd; padding:6px; font-size:14px; }
+    th { background:#f6f6f6; }
+  </style>
+</head>
+<body>
+  <h1>Scan QR</h1>
+
+  <label>Station ID <input id="stationId" placeholder="e.g. ST-01"></label>
+  <label>Scanner ID <input id="scannerId" placeholder="e.g. PH-01"></label>
+  <button id="saveIds">Save IDs</button>
+  <button id="clearIds">Clear saved Station/Scanner</button>
+  <button id="clearMap">Clear per-UID mappings</button>
+
+  <div id="reader"></div>
+
+  <h3>Last scan</h3>
+  <div id="last"></div>
+
+  <button id="send" disabled>Send to server (stub)</button>
+  <div id="log"></div>
+
+  <h3>Per-UID bindings (stored on this device)</h3>
+  <table id="mapTable">
+    <thead><tr><th>UID</th><th>Station (stored)</th><th>Scanner (stored)</th><th>First seen</th><th>Last seen</th></tr></thead>
+    <tbody></tbody>
+  </table>
+
+  <script src="https://unpkg.com/html5-qrcode"></script>
+  <script>
+    // ===== Config =====
+    const apiBase = "https://localhost:8443"; // not used in this stub
+    const MAP_KEY = "uid_station_map_v1";      // per-UID binding store
+    const IDS_KEY = "station_scanner_ids_v1";  // current Station/Scanner store
+
+    // ===== Elements =====
+    const stationInput = document.getElementById("stationId");
+    const scannerInput = document.getElementById("scannerId");
+    const saveBtn = document.getElementById("saveIds");
+    const clearIdsBtn = document.getElementById("clearIds");
+    const clearMapBtn = document.getElementById("clearMap");
+    const lastDiv = document.getElementById("last");
+    const logDiv  = document.getElementById("log");
+    const sendBtn = document.getElementById("send");
+    const mapTableBody = document.querySelector("#mapTable tbody");
+
+    function log(msg){ logDiv.textContent = msg; }
+
+    // ===== Load/Save helpers =====
+    function loadIds(){
+      try {
+        const j = JSON.parse(localStorage.getItem(IDS_KEY) || "{}");
+        return { station_id: j.station_id || "", scanner_id: j.scanner_id || "" };
+      } catch { return { station_id:"", scanner_id:"" }; }
+    }
+    function saveIds(ids){
+      localStorage.setItem(IDS_KEY, JSON.stringify(ids));
+    }
+    function loadMap(){
+      try { return JSON.parse(localStorage.getItem(MAP_KEY) || "{}"); }
+      catch { return {}; }
+    }
+    function saveMap(map){
+      localStorage.setItem(MAP_KEY, JSON.stringify(map));
+    }
+
+    // Bootstrap from URL once: ?station=ST-02&scanner=PH-02
+    (function bootstrapFromUrl(){
+      const u = new URL(location.href);
+      const st = u.searchParams.get("station");
+      const sc = u.searchParams.get("scanner");
+      const cur = loadIds();
+      const next = { 
+        station_id: st || cur.station_id || "", 
+        scanner_id: sc || cur.scanner_id || "" 
+      };
+      saveIds(next);
+    })();
+
+    // Put current IDs into inputs for visibility
+    (function initInputs(){
+      const {station_id, scanner_id} = loadIds();
+      stationInput.value = station_id;
+      scannerInput.value = scanner_id;
+      if (station_id || scanner_id) {
+        log(`Loaded Station/Scanner → Station: ${station_id || "none"}, Scanner: ${scanner_id || "none"}`);
+      } else {
+        log("No Station/Scanner saved yet. Enter and click Save once.");
+      }
+    })();
+
+    // Save/Clear actions
+    saveBtn.onclick = () => {
+      const s = stationInput.value.trim();
+      const c = scannerInput.value.trim();
+      saveIds({ station_id: s, scanner_id: c });
+      log(`Saved Station/Scanner → Station: ${s || "none"}, Scanner: ${c || "none"}`);
+    };
+    clearIdsBtn.onclick = () => {
+      if(!confirm("Clear saved Station/Scanner on this device?")) return;
+      saveIds({ station_id:"", scanner_id:"" });
+      stationInput.value = "";
+      scannerInput.value = "";
+      log("Cleared Station/Scanner. Enter and Save again, or use URL params.");
+    };
+    clearMapBtn.onclick = () => {
+      if(!confirm("Clear ALL per-UID bindings on this device?")) return;
+      saveMap({});
+      renderMap();
+      log("Cleared per-UID mappings.");
+    };
+
+    // Render per-UID map
+    function renderMap(){
+      const MAP = loadMap();
+      mapTableBody.innerHTML = "";
+      Object.keys(MAP).sort().forEach(uid=>{
+        const r = MAP[uid];
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td>${uid}</td>
+          <td>${r.station_id}</td>
+          <td>${r.scanner_id}</td>
+          <td>${r.first_seen}</td>
+          <td>${r.last_seen}</td>
+        `;
+        mapTableBody.appendChild(tr);
+      });
+    }
+    renderMap();
+
+    // ===== QR scanner =====
+    let lastQR = null;
+    const qr = new Html5Qrcode("reader");
+    Html5Qrcode.getCameras().then(cams=>{
+      const back = cams.find(c=>/back|rear|environment/i.test(c.label)) || cams[0];
+      return qr.start(
+        back.id,
+        { fps:10, qrbox:{width:250, height:250} },
+        onDecoded,
+        _ => {}
+      );
+    }).catch(err=>log("Camera error: " + err));
+
+    // Per-UID bind logic:
+    //  - First time we see a UID → bind it to current Station/Scanner and store.
+    //  - Next times → show the stored Station/Scanner, not the latest.
+    function onDecoded(text){
+      const uid = text.trim();
+      lastQR = uid;
+
+      const idsNow = loadIds(); // current selection at the moment of scan
+      const nowISO = new Date().toISOString();
+
+      const MAP = loadMap();
+      if (!MAP[uid]) {
+        // First time this UID is seen → bind it
+        MAP[uid] = {
+          station_id: idsNow.station_id || "(unset)",
+          scanner_id: idsNow.scanner_id || "(unset)",
+          first_seen: nowISO,
+          last_seen: nowISO
+        };
+        saveMap(MAP);
+        renderMap();
+        lastDiv.textContent =
+          `UID: ${uid}
+Bound (first time) → Station: ${MAP[uid].station_id}, Scanner: ${MAP[uid].scanner_id}
+Current selection → Station: ${idsNow.station_id || "(unset)"}, Scanner: ${idsNow.scanner_id || "(unset)"}
+Time: ${nowISO}`;
+        log("New UID bound to current Station/Scanner.");
+      } else {
+        // Already known → keep stored binding; update last_seen
+        MAP[uid].last_seen = nowISO;
+        saveMap(MAP);
+        renderMap();
+        lastDiv.textContent =
+          `UID: ${uid}
+Stored mapping → Station: ${MAP[uid].station_id}, Scanner: ${MAP[uid].scanner_id}
+Current selection → Station: ${idsNow.station_id || "(unset)"}, Scanner: ${idsNow.scanner_id || "(unset)"}
+Time: ${nowISO}`;
+        log("Existing UID scanned. Showing stored mapping (by design).");
+      }
+
+      // Enable send button if you want to post later
+      sendBtn.disabled = false;
+      if (navigator.vibrate) navigator.vibrate(60);
+    }
+
+    // Stubbed send (kept for completeness)
+    function uuid(){
+      return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c=>{
+        const r = crypto.getRandomValues(new Uint8Array(1))[0] & 15;
+        const v = c==='x' ? r : (r&0x3|0x8);
+        return v.toString(16);
+      });
+    }
+    sendBtn.onclick = async () => {
+      if (!lastQR){ log("No QR captured yet."); return; }
+      const MAP = loadMap();
+      const rec = MAP[lastQR];
+      if (!rec){ log("This UID has no stored mapping (unexpected). Scan it once first."); return; }
+
+      // If you later add a backend, send rec.station_id / rec.scanner_id as the authoritative values for this UID
+      const body = {
+        product_id: lastQR,
+        station_id: rec.station_id,
+        scanner_id: rec.scanner_id,
+        client_ts_utc: new Date().toISOString()
+      };
+
+      // Example fetch (commented out; no backend here)
+      // const res = await fetch(apiBase + "/v1/scans", { method:"POST", headers:{ "Content-Type":"application/json", "Idempotency-Key": uuid() }, body: JSON.stringify(body) });
+      // const data = await res.json();
+      // log("Server reply: " + JSON.stringify(data, null, 2));
+
+      log("Prepared payload (no backend): " + JSON.stringify(body));
+    };
+  </script>
+</body>
+</html>
